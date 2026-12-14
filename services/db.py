@@ -78,7 +78,12 @@ async def get_bot_stats():
 # --- РОБОТА З НАЛАШТУВАННЯМИ ---
 async def get_admin_settings(admin_id):
     try:
-        res = supabase.table("admin_settings").select("*").eq("admin_id", admin_id).execute()
+        res = (
+            supabase.table("admin_settings")
+            .select("admin_id, sync_notifications, execution_notifications, track_danilo")
+            .eq("admin_id", admin_id)
+            .execute()
+        )
         if res.data:
             return res.data[0]
         else:
@@ -166,4 +171,4 @@ def delete_broadcast(bc_id):
 
 def get_scheduled_broadcasts():
     bcs = load_broadcasts()
-    return [bc for bc in bcs.values() if bc.get("status") == "scheduled"]
+    return [bc for bc in bcs.values() if bc.get("status") == "scheduled"]

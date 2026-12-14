@@ -1,5 +1,10 @@
 import asyncio
 from datetime import datetime, timedelta
+try:
+    from zoneinfo import ZoneInfo
+    KYIV_TZ = ZoneInfo("Europe/Kyiv")
+except Exception:
+    KYIV_TZ = None
 # pyrefly: ignore [missing-import]
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile, InputMediaPhoto
@@ -114,7 +119,7 @@ async def monitor_and_sync_entries(bot: Bot):
             # Запрашиваем из БД записи ТОЛЬКО за сканируемые даты (чтобы не упираться в лимит 1000 строк)
             db_res = (
                 supabase.table("appointments")
-                .select("*")
+                .select("id, date, row_idx, doctor, execution_stage")
                 .filter("status", "in", '("confirmed", "pending")')
                 .in_("date", scan_dates)
                 .execute()
@@ -425,7 +430,7 @@ async def monitor_and_sync_entries(bot: Bot):
             print(f"🔥 [CRITICAL ERROR] Помилка в циклі моніторингу: {e}", flush=True)
         
         try:
-            await asyncio.wait_for(force_sync_event.wait(), timeout=60.0)
+            await asyncio.wait_for(force_sync_event.wait(), timeout=300.0)
             force_sync_event.clear()
             print("🔔 [SYSTEM] Отримано сигнал примусової синхронізації!", flush=True)
         except asyncio.TimeoutError:
@@ -491,7 +496,15 @@ async def reminder_scheduler(bot: Bot):
     while True:
         try:
             now = datetime.now() + timedelta(hours=2)
-            response = supabase.table("appointments").select("*").eq("status", "confirmed").execute()
+            today_str = now.strftime("%d.%m.%Y")
+            tomorrow_str = (now + timedelta(days=1)).strftime("%d.%m.%Y")
+            response = (
+                supabase.table("appointments")
+                .select("id, user_id, date, time, remind_day_sent, remind_morning_sent, remind_hour_sent")
+                .eq("status", "confirmed")
+                .in_("date", [today_str, tomorrow_str])
+                .execute()
+            )
             rows = response.data
 
             for row in rows:
@@ -531,14 +544,24 @@ async def execution_monitor(bot: Bot):
     while True:
         try:
             now = datetime.now() + timedelta(hours=2)
+            kyiv_hour = datetime.now(KYIV_TZ).hour if KYIV_TZ else now.hour
+            if kyiv_hour >= 21 or kyiv_hour < 7:
+                await asyncio.sleep(120)
+                continue
+
             today_str = now.strftime("%d.%m.%Y")
             
             # Запрос строго по врачу "Тетерник" — Данило сюда не попадает никогда
-            res = supabase.table("appointments").select("*")\
-                .eq("date", today_str)\
-                .eq("doctor", "Тетерник")\
-                .eq("status", "confirmed")\
-                .neq("execution_stage", "Выполенено").execute()
+            res = (
+                supabase.table("appointments")
+                .select("id, name, date, time, service, anesthesia, execution_stage")
+                .eq("date", today_str)
+                .eq("doctor", "Тетерник")
+                .eq("status", "confirmed")
+                .neq("execution_stage", "Выполенено")
+                .or_("execution_stage.is.null,execution_stage.neq.Tracking_Stopped")
+                .execute()
+            )
             
             for row in res.data:
                 if row['execution_stage'] in ["Tracking_Stopped", "Выполенено"]:
@@ -591,7 +614,7 @@ async def execution_monitor(bot: Bot):
 
         except Exception as e:
             print(f"Error in execution_monitor: {e}")
-        await asyncio.sleep(30)
+        await asyncio.sleep(120)
 
 
 # --- 5. МОНИТОРИНГ ИЗМЕНЕНИЙ СТАТУСА И УВЕДОМЛЕНИЕ ПАЦИЕНТОВ ---
@@ -604,7 +627,12 @@ async def status_notification_monitor(bot: Bot):
 
             # 0. Новые заявки с сайта (из таблицы site_leads)
             try:
-                res_new = supabase.table("site_leads").select("*").eq("notified", False).execute()
+                res_new = (
+                    supabase.table("site_leads")
+                    .select("id, name, phone, service, comment")
+                    .eq("notified", False)
+                    .execute()
+                )
                 for row in res_new.data:
                     for admin_id in ADMIN_IDS:
                         try:
@@ -626,7 +654,13 @@ async def status_notification_monitor(bot: Bot):
 
             # 1. Записи со статусом "confirmed", но без установленного execution_stage
             # (подтвержденные из веб-панели администрирования)
-            res_confirmed = supabase.table("appointments").select("*").eq("status", "confirmed").is_("execution_stage", "null").execute()
+            res_confirmed = (
+                supabase.table("appointments")
+                .select("id, date, user_id, service")
+                .eq("status", "confirmed")
+                .is_("execution_stage", "null")
+                .execute()
+            )
             
             for row in res_confirmed.data:
                 should_notify = False
@@ -661,7 +695,13 @@ async def status_notification_monitor(bot: Bot):
 
             # 2. Записи со статусом "cancelled", у которых execution_stage не в ['Cancelled_Notified', 'Cancelled_By_User']
             # (отмененные из веб-панели или Sheets, о которых мы еще не уведомили)
-            res_cancelled = supabase.table("appointments").select("*").eq("status", "cancelled").execute()
+            res_cancelled = (
+                supabase.table("appointments")
+                .select("id, date, user_id, execution_stage")
+                .eq("status", "cancelled")
+                .or_("execution_stage.is.null,execution_stage.not.in.(Cancelled_Notified,Cancelled_By_User)")
+                .execute()
+            )
             
             for row in res_cancelled.data:
                 stage = row.get("execution_stage")
@@ -694,7 +734,7 @@ async def status_notification_monitor(bot: Bot):
         except Exception as e:
             print(f"🔥 [NOTIFIER ERROR] Помилка в циклі моніторингу статусів: {e}", flush=True)
             
-        await asyncio.sleep(15)
+        await asyncio.sleep(60)
 
 
 # --- 6. ШЕДУЛЕР ТА ВИКОНАННЯ РОЗСИЛОК (BROADCASTS) ---
@@ -794,6 +834,6 @@ async def broadcast_scheduler(bot: Bot):
         except Exception as e:
             print(f"🔥 [BROADCAST ERROR] Ошибка в шедулере рассылок: {e}", flush=True)
             
-        await asyncio.sleep(30)
+        await asyncio.sleep(300)
 
 
