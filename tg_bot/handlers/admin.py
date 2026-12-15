@@ -15,7 +15,6 @@ from tg_bot.states import BroadcastState
 from services.sheets import (
     get_schedule_report, schedule_sheet, get_monday_str,
     get_col_idx, get_next_row_idx, update_sheet_slots, update_execution_stage,
-    get_raw_appointments
     get_raw_appointments, find_slot_cell
 )
 from services.renderer import generate_schedule_image
