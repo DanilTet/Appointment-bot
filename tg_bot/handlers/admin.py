@@ -16,6 +16,7 @@ from services.sheets import (
     get_schedule_report, schedule_sheet, get_monday_str,
     get_col_idx, get_next_row_idx, update_sheet_slots, update_execution_stage,
     get_raw_appointments
+    get_raw_appointments, find_slot_cell
 )
 from services.renderer import generate_schedule_image
 from tg_bot.keyboards import get_settings_kb
@@ -171,6 +172,15 @@ async def admin_approve(callback: CallbackQuery):
         ws = schedule_sheet.worksheet(get_monday_str(dt))
         col = get_col_idx(dt)
         row = int(data['row_idx'])
+        ws, row, col = find_slot_cell(
+            schedule_sheet,
+            data['date'],
+            target_time_str=data.get('time'),
+            row_idx=data.get('row_idx'),
+        )
+        anchor = 4
+        if data.get('row_idx') is not None:
+            anchor = 4 + (row - int(data['row_idx']))
         hour = int(data['time'].split(":")[0])
 
         needs_double = (data['service'] in ["Гастро", "Бронхо", "Ректо"]) and (data['anesthesia'] == "Наркоз ")
@@ -181,6 +191,7 @@ async def admin_approve(callback: CallbackQuery):
         
         if needs_double and hour < 11: # Продовження на другий слот
             next_row = get_next_row_idx(row)
+            next_row = get_next_row_idx(row, anchor_row=anchor)
             update_sheet_slots(ws, next_row, col, data)
         
         supabase.table("appointments").update({"status": "confirmed", "execution_stage": "Запланировано"}).eq("id", appt_id).execute()
@@ -261,12 +272,22 @@ async def handle_set_stage(callback: CallbackQuery):
     dt = datetime.strptime(data['date'], "%d.%m.%Y")
     ws = schedule_sheet.worksheet(get_monday_str(dt))
     col = get_col_idx(dt)
+    ws, row_idx, col = find_slot_cell(
+        schedule_sheet,
+        data['date'],
+        target_time_str=data.get('time'),
+        row_idx=data.get('row_idx'),
+    )
+    anchor = 4
+    if data.get('row_idx') is not None:
+        anchor = 4 + (row_idx - int(data['row_idx']))
 
     await update_execution_stage(appt_id, stage, ws, row_idx, col)
     
     is_double = (data['service'] in ["Гастро", "Бронхо", "Ректо"]) and ("Наркоз" in data['anesthesia'])
     if is_double and hour < 11:
         next_row = get_next_row_idx(row_idx)
+        next_row = get_next_row_idx(row_idx, anchor_row=anchor)
         try: ws.update_cell(next_row + 4, col, stage)
         except: pass
 
@@ -995,4 +1016,4 @@ async def bc_cancel(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in ADMIN_IDS:
         return
     await state.clear()
-    await admin_broadcast_menu(callback, state)
+    await admin_broadcast_menu(callback, state)

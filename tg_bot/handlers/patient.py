@@ -16,7 +16,8 @@ from config import ADMIN_IDS, SERVICE_MAP, USER_SERVICES, SKIP_ROWS, REVERSE_SER
 from services.db import supabase, log_user_visit
 from services.sheets import (
     get_available_dates, schedule_sheet, get_monday_str, 
-    get_col_idx, is_time_allowed, clear_sheet_slot, get_next_row_idx
+    get_col_idx, is_time_allowed, clear_sheet_slot, get_next_row_idx,
+    find_worksheet_by_date, find_anchor_row, find_slot_cell
 )
 from tg_bot.states import Appointment, Review
 
@@ -450,20 +451,26 @@ async def process_date_selection(callback: CallbackQuery, state: FSMContext):
     service = user_data.get("service", "")
     anesthesia = user_data.get("anesthesia", "")
 
-    dt = datetime.strptime(date_val, "%d.%m.%Y")
-    ws = schedule_sheet.worksheet(get_monday_str(dt))
+    dt = datetime.strptime(date_val.strip(), "%d.%m.%Y")
+    ws = find_worksheet_by_date(schedule_sheet, get_monday_str(dt))
+    if ws is None:
+        await callback.answer("Помилка: лист розкладу не знайдено!", show_alert=True)
+        return
     col, data = get_col_idx(dt) - 1, ws.get_all_values()
 
     buttons = []
-    curr_row = 4
+    anchor = find_anchor_row(data)
+    base_anchor = anchor if anchor is not None else 4
+    curr_row = base_anchor
 
     while curr_row < len(data):
-        if (curr_row + 1) in SKIP_ROWS or curr_row + 1 >= len(data):
+        canonical_row = (curr_row - base_anchor) + 5
+        if canonical_row in SKIP_ROWS or curr_row + 1 >= len(data):
             curr_row += 1
             continue
 
-        time_val = data[curr_row][col-1].strip()
-        patient_name = data[curr_row + 1][col].strip()
+        time_val = data[curr_row][col-1].strip() if (col - 1) < len(data[curr_row]) else ""
+        patient_name = data[curr_row + 1][col].strip() if col < len(data[curr_row + 1]) else ""
 
         if is_time_allowed(service, anesthesia, time_val):
             if not patient_name:
@@ -471,14 +478,15 @@ async def process_date_selection(callback: CallbackQuery, state: FSMContext):
 
                 if needs_double:
                     next_row_idx = curr_row + 5
-                    if next_row_idx + 1 < len(data) and (next_row_idx + 1) not in SKIP_ROWS:
-                        next_patient = data[next_row_idx + 1][col].strip()
-                        next_time = data[next_row_idx][col-1].strip()
+                    next_canonical = (next_row_idx - base_anchor) + 5
+                    if next_row_idx + 1 < len(data) and next_canonical not in SKIP_ROWS:
+                        next_patient = data[next_row_idx + 1][col].strip() if col < len(data[next_row_idx + 1]) else ""
+                        next_time = data[next_row_idx][col-1].strip() if (col - 1) < len(data[next_row_idx]) else ""
 
-                        if not next_patient and int(next_time.split(":")[0]) < 11:
-                            buttons.append([InlineKeyboardButton(text=f"🕒 {time_val} (30 хв)", callback_data=f"time_{curr_row + 1}_{time_val}")])
+                        if not next_patient and next_time and ":" in next_time and int(next_time.split(":")[0]) < 11:
+                            buttons.append([InlineKeyboardButton(text=f"🕒 {time_val} (30 хв)", callback_data=f"time_{canonical_row}_{time_val}")])
                 else:
-                    buttons.append([InlineKeyboardButton(text=f"🕒 {time_val}", callback_data=f"time_{curr_row + 1}_{time_val}")])
+                    buttons.append([InlineKeyboardButton(text=f"🕒 {time_val}", callback_data=f"time_{canonical_row}_{time_val}")])
         
         curr_row += 5
 
@@ -635,17 +643,22 @@ async def process_cancel_appointment(callback: CallbackQuery):
         supabase.table("appointments").update({"status": "cancelled", "execution_stage": "Cancelled_By_User"}).eq("id", appt_id).execute()
         
         try:
-            dt = datetime.strptime(data['date'], "%d.%m.%Y")
-            ws = schedule_sheet.worksheet(get_monday_str(dt))
-            col = get_col_idx(dt)
-            r_idx = int(data['row_idx'])
+            ws, r_idx, col = find_slot_cell(
+                schedule_sheet,
+                data['date'],
+                target_time_str=data.get('time'),
+                row_idx=data.get('row_idx'),
+            )
+            anchor = 4
+            if data.get('row_idx') is not None:
+                anchor = 4 + (r_idx - int(data['row_idx']))
 
             clear_sheet_slot(ws, r_idx, col)
             is_double = (data['service'] in ["Гастро", "Бронхо", "Ректо"]) and (data['anesthesia'] == "Наркоз ")
             hour = int(data['time'].split(":")[0])
 
             if is_double and hour < 11:
-                next_row = get_next_row_idx(r_idx)
+                next_row = get_next_row_idx(r_idx, anchor_row=anchor)
                 clear_sheet_slot(ws, next_row, col)
 
             admin_msg = (
